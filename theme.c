@@ -155,6 +155,7 @@ static void init_styles(const ul_theme *theme) {
     lv_style_set_radius(&(styles.textarea), lv_dpx(theme->textarea.corner_radius));
     lv_style_set_pad_all(&(styles.textarea), lv_dpx(theme->textarea.pad));
     lv_style_set_text_font(&(styles.textarea), &lv_font_unscii_16);
+    lv_style_set_text_line_space(&(styles.textarea), 4);
 
     reset_style(&(styles.textarea_placeholder));
     lv_style_set_text_color(&(styles.textarea_placeholder), lv_color_hex(theme->textarea.placeholder_color));
