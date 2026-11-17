@@ -23,38 +23,40 @@
 
 #include "log.h"
 
-#include "lvgl/src/widgets/keyboard/lv_keyboard_global.h"
-
-#include "termstr.h"
-
 #include <fcntl.h>
 #include <stdbool.h>
 #include <unistd.h>
 
-#include <linux/kd.h>
-
-#include <sys/ioctl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
+#include <string.h>
 #include <poll.h>
 #include <pthread.h>
 #include <pty.h>
 #include <signal.h>
-#include <termios.h>
 
 /**
  * Static variables
  */
 
 static char terminal_buffer[BUFFER_SIZE];
+static size_t terminal_buffer_length = 0;
+
+/* NUL-separated submissions, including their Enter or Tab byte. Keep room
+ * for another full line while the first write is still in progress. */
+static char pending_input[2 * (BUFFER_SIZE + 1)];
+static size_t pending_length;
+static size_t written;
+static bool interrupt_pending;
+static bool suspend_pending;
 
 static int pid = 0;
 static int sig_int_pid = -1;
 static int tty_fd = 0;
 
-bool term_needs_update = false;
-
-pthread_mutex_t tty_mutex;
+static pthread_mutex_t tty_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t output_consumed = PTHREAD_COND_INITIALIZER;
 
 /**
  * Static prototypes
@@ -91,18 +93,10 @@ static void run_kill_child_pids(int signal) {
     pclose(fp);
 }
 
-static void clean_command_buffer() {
-    command_buffer_pos = 0;
-    command_buffer_length = 0;
-    for (long unsigned int i = 0; i < sizeof(command_buffer); i++)
-        command_buffer[i] = '\0';
-}
-
-void disable_echo(int fd) {
-    struct termios term;
-    tcgetattr(fd, &term);
-    term.c_lflag &= ~ECHO;
-    tcsetattr(fd, TCSANOW, &term);
+/* Called with tty_mutex held. The keyboard draft belongs to the UI. */
+static void clean_command_buffer(void) {
+    memset(pending_input, 0, pending_length);
+    pending_length = written = 0;
 }
 
 static void* tty_thread(void* arg)
@@ -113,12 +107,12 @@ static void* tty_thread(void* arg)
     ws.ws_col = tty_dimen->width / 8; //max width of font_32
     ws.ws_row = tty_dimen->height / 16; //max height of font_32
     pid = forkpty(&tty_fd, NULL, NULL, &ws);
+    if (pid < 0) {
+        ul_log(UL_LOG_LEVEL_ERROR, "Could not create PTY");
+        return NULL;
+    }
     if (sig_int_pid < 0)
         sig_int_pid = pid;
-
-    char* entered_command = NULL;
-    char* cut_terminal = NULL;
-    int tmp_length = 0;
 
     if (pid == 0) {
         putenv("TERM=xterm");
@@ -128,73 +122,64 @@ static void* tty_thread(void* arg)
         }
         char* args[] = { shell, "-l", "-i", NULL };
         execvp(args[0], args);
+        _exit(127);
     } else {
-        char* shell = getenv("SHELL");
-        if (shell != NULL && strlen(shell) > 0) {
-            disable_echo(tty_fd);
+        int flags = fcntl(tty_fd, F_GETFL);
+        if (flags < 0 || fcntl(tty_fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+            ul_log(UL_LOG_LEVEL_ERROR, "Could not configure PTY");
+            close(tty_fd);
+            return NULL;
         }
 
-        struct pollfd p[2] = { { tty_fd, POLLIN | POLLOUT, 0 } };
+        struct pollfd p = { tty_fd, 0, 0 };
         while (1) {
             pthread_mutex_lock(&tty_mutex);
-            poll(p, 2, 10);
-
-            usleep(100);
-
-            if (sig_int_sent) {
-                run_kill_child_pids(SIGINT);
-                kill(pid, SIGINT);
-                sig_int_sent = false;
-                clean_command_buffer();
+            p.events = terminal_buffer_length == 0 ? POLLIN : 0;
+            if (pending_length > 0)
+                p.events |= POLLOUT;
+            pthread_mutex_unlock(&tty_mutex);
+            if (poll(&p, 1, 10) < 0) {
+                if (errno == EINTR)
+                    continue;
+                break;
             }
-            if (sig_tstp_sent) {
-                run_kill_child_pids(SIGTSTP);
-                kill(pid, SIGTSTP);
-                sig_tstp_sent = false;
-                clean_command_buffer();
+            if (p.revents & POLLNVAL)
+                break;
+
+            pthread_mutex_lock(&tty_mutex);
+            /* A hangup is reported even if POLLIN was disabled while the UI
+             * owned the previous chunk. Drain the PTY before closing it. */
+            bool hung_up = p.revents & (POLLHUP | POLLERR);
+            if (hung_up) {
+                while (terminal_buffer_length > 0)
+                    pthread_cond_wait(&output_consumed, &tty_mutex);
             }
 
-            if ((p[0].revents & POLLIN) && !term_needs_update) {
-                int readValue = read(tty_fd, &terminal_buffer, BUFFER_SIZE);
-                terminal_buffer[readValue] = '\0';
-
-                if (tmp_length != 0) {
-                    cut_terminal = (char*)malloc(tmp_length);
-                    memcpy(cut_terminal, terminal_buffer, tmp_length);
-                    cut_terminal[tmp_length] = '\0';
+            if (!hung_up && (interrupt_pending || suspend_pending)) {
+                int signo = interrupt_pending ? SIGINT : SIGTSTP;
+                if (interrupt_pending) {
+                    interrupt_pending = false;
+                } else {
+                    suspend_pending = false;
                 }
-
-                if (entered_command == NULL || cut_terminal == NULL || strlen(entered_command) == 0 || strcmp(entered_command,cut_terminal) != 0)
-                    term_needs_update = true;
-                else if (strcmp(entered_command, cut_terminal) == 0) {
-                    remove_escape_codes(terminal_buffer);
-                    for (size_t i = 0; i < strlen(terminal_buffer) - 1; i++)
-                    {
-                        if (terminal_buffer[i] == 0x5e && terminal_buffer[i + 1] == 0x40)
-                        {
-                            terminal_buffer[i] = '\n';
-                            terminal_buffer[i+1] = '\n';
-                        }
-                    }
-                    int copy_size = strlen(terminal_buffer) - strlen(entered_command);
-                    if (copy_size-2 > 0){
-                        memcpy(terminal_buffer,terminal_buffer+strlen(entered_command), copy_size);
-                        terminal_buffer[copy_size] = 0;
-                        term_needs_update = true;
-                    }
-                }
-                if ((entered_command != NULL) && (strlen(entered_command) > 0)) {
-                    free(entered_command);
-                    entered_command = NULL;
-                }
-                if (cut_terminal != NULL) {
-                    free(cut_terminal);
-                    cut_terminal = NULL;
-                }
+                pthread_mutex_unlock(&tty_mutex);
+                run_kill_child_pids(signo);
+                kill(pid, signo);
+                continue;
             }
-            else if ((p[0].revents & POLLOUT) && command_ready_to_send) {
-                char first_word[5];
-                sscanf(command_buffer, "%4s", first_word);
+
+            if ((p.revents & POLLIN) || hung_up) {
+                ssize_t length = read(tty_fd, terminal_buffer, sizeof(terminal_buffer));
+                if (length == 0 || (length < 0 && errno != EINTR && (hung_up || errno != EAGAIN))) {
+                    pthread_mutex_unlock(&tty_mutex);
+                    break;
+                }
+                if (length > 0)
+                    terminal_buffer_length = (size_t)length;
+            }
+            if (!hung_up && (p.revents & POLLOUT) && pending_length > 0) {
+                char first_word[5] = {0};
+                sscanf(pending_input, "%4s", first_word);
                 if (strcmp(first_word, "exit") == 0) {
                     run_kill_child_pids(SIGTERM);
                     kill(pid, SIGTERM);
@@ -203,14 +188,28 @@ static void* tty_thread(void* arg)
                     exit(0);
                 }
 
-                write(tty_fd, command_buffer, strlen(command_buffer));
-                command_ready_to_send = false;
-                entered_command = strdup(command_buffer);
-                tmp_length = strlen(command_buffer);
-                clean_command_buffer();
+                size_t length = strlen(pending_input);
+                ssize_t count = write(tty_fd, pending_input + written, length - written);
+                if (count > 0)
+                    written += (size_t)count;
+                else if (count < 0 && errno != EINTR && errno != EAGAIN) {
+                    ul_log(UL_LOG_LEVEL_ERROR, "Could not write PTY input");
+                    pthread_mutex_unlock(&tty_mutex);
+                    break;
+                }
+                if (written == length) {
+                    if (pending_length == length + 1) {
+                        clean_command_buffer();
+                    } else {
+                        pending_length -= length + 1;
+                        memmove(pending_input, pending_input + length + 1, pending_length);
+                        written = 0;
+                    }
+                }
             }
             pthread_mutex_unlock(&tty_mutex);
         }
+        close(tty_fd);
     }
 
     return NULL;
@@ -238,7 +237,43 @@ bool ul_terminal_prepare_current_terminal(int term_width, int term_height) {
     return true;
 }
 
-char* ul_terminal_update_interpret_buffer()
-{
-    return (char*) &terminal_buffer;
+bool ul_terminal_submit_input(const char *text, char terminator) {
+    size_t length = strlen(text);
+    if (length >= BUFFER_SIZE || (terminator != '\n' && terminator != '\t')) {
+        return false;
+    }
+    pthread_mutex_lock(&tty_mutex);
+    if (length + 2 > sizeof(pending_input) - pending_length) {
+        pthread_mutex_unlock(&tty_mutex);
+        return false;
+    }
+    memcpy(pending_input + pending_length, text, length);
+    pending_length += length;
+    pending_input[pending_length++] = terminator;
+    pending_input[pending_length++] = '\0';
+    pthread_mutex_unlock(&tty_mutex);
+    return true;
+}
+
+void ul_terminal_interrupt(int signo) {
+    pthread_mutex_lock(&tty_mutex);
+    clean_command_buffer();
+    if (signo == SIGINT) {
+        interrupt_pending = true;
+    } else if (signo == SIGTSTP) {
+        suspend_pending = true;
+    }
+    pthread_mutex_unlock(&tty_mutex);
+}
+
+size_t ul_terminal_read_output(char *buffer, size_t capacity) {
+    pthread_mutex_lock(&tty_mutex);
+    size_t length = terminal_buffer_length < capacity ? terminal_buffer_length : capacity;
+    memcpy(buffer, terminal_buffer, length);
+    terminal_buffer_length -= length;
+    memmove(terminal_buffer, terminal_buffer + length, terminal_buffer_length);
+    if (length && terminal_buffer_length == 0)
+        pthread_cond_signal(&output_consumed);
+    pthread_mutex_unlock(&tty_mutex);
+    return length;
 }

@@ -30,6 +30,7 @@
 #include "theme.h"
 #include "themes.h"
 #include "termstr.h"
+#include "termview.h"
 
 #include "lv_drv_conf.h"
 
@@ -44,14 +45,16 @@
 #endif /* USE_MINUI */
 
 #include "lvgl/lvgl.h"
+#include "lvgl/src/widgets/keyboard/lv_keyboard_global.h"
 
 #include "squeek2lvgl/sq2lv.h"
 
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <time.h>
 #include <unistd.h>
-#include <ctype.h>
 
 #include <sys/reboot.h>
 #include <sys/time.h>
@@ -70,18 +73,11 @@ bool is_keyboard_hidden = true;
 lv_obj_t *keyboard = NULL;
 lv_obj_t* t_box = NULL;
 
-#define MAX_TEXTAREA_LENGTH 9314
 #define UPDATE_INTERVAL 16666 // microseconds (approx. 60 FPS)
-#define BUFFER_SIZE 4096
 
-static char previous_content[BUFFER_SIZE] = {0};
 static struct timespec last_update_time = {0, 0};
-
-pthread_t tty_update_thread;
-pthread_mutex_t tty_updater_mutex = PTHREAD_MUTEX_INITIALIZER;
-pthread_cond_t tty_cond = PTHREAD_COND_INITIALIZER;
-bool tty_thread_running = true;
-bool tty_update_needed = false;
+static ul_termstr_parser output_parser = {0};
+static ul_termview output_view;
 
 /**
  * Static prototypes
@@ -130,15 +126,11 @@ static void send_sig_term();
  */
 static void sigaction_handler(int signum);
 
-static void request_tty_update(void);
+static void update_tty(void);
 
-static void update_tty(char * loc, int length, bool split);
+static void tty_output_cb(ul_termstr_command command, const char *text, unsigned int parameter);
 
-static void* tty_update_thread_func(void* arg);
-
-static void split_and_add_tty();
-
-static void clean_illegal_chars(char *loc);
+static void refresh_tty(void);
 
 static bool is_time_to_update();
 
@@ -188,7 +180,46 @@ static void keyboard_value_changed_cb(lv_event_t *event) {
         return;
     }
 
-    lv_keyboard_def_event_cb(event);
+    const char *key = lv_btnmatrix_get_btn_text(kb, btn_id);
+    if (key == NULL) {
+        return;
+    }
+
+    /* The fork's default submit handler overwrites the character at the
+     * cursor. Submit the full draft without editing it, even mid-line. */
+    bool tab = strcmp(key, "Tab") == 0;
+    bool interrupt = strcmp(key, "Ctrl+C") == 0;
+    if (tab || strcmp(key, "Enter") == 0 || strcmp(key, LV_SYMBOL_NEW_LINE) == 0) {
+        if (!ul_terminal_submit_input(command_buffer, tab ? '\t' : '\n')) {
+            ul_log(UL_LOG_LEVEL_WARNING, "PTY input full, keeping current command");
+            return;
+        }
+    } else if (interrupt || strcmp(key, "Ctrl+Z") == 0) {
+        ul_terminal_interrupt(interrupt ? SIGINT : SIGTSTP);
+    } else {
+        if (strlen(command_buffer) + strlen(key) >= sizeof(command_buffer) &&
+            strcmp(key, LV_SYMBOL_BACKSPACE) != 0 && strcmp(key, LV_SYMBOL_LEFT) != 0 &&
+            strcmp(key, LV_SYMBOL_RIGHT) != 0) {
+            return;
+        }
+        lv_textarea_set_cursor_pos(t_box, starting_buffer_pos + command_buffer_pos);
+        lv_keyboard_def_event_cb(event);
+
+        /* The widget edits whole characters, but the fork's keyboard buffer
+         * only copies the first byte and can truncate a mid-line deletion. */
+        const char *draft = lv_textarea_get_text(t_box) + output_view.length;
+        snprintf(command_buffer, sizeof(command_buffer), "%s", draft);
+        command_buffer_length = _lv_txt_get_encoded_length(command_buffer);
+        command_buffer_pos = lv_textarea_get_cursor_pos(t_box) - starting_buffer_pos;
+        ending_buffer_pos = starting_buffer_pos + command_buffer_length;
+        if (ul_termview_trim(&output_view, lv_textarea_get_text(t_box)))
+            refresh_tty();
+        return;
+    }
+
+    command_buffer[0] = '\0';
+    command_buffer_length = command_buffer_pos = 0;
+    refresh_tty();
 }
 
 static void keyboard_ready_cb(lv_event_t *event) {
@@ -205,110 +236,31 @@ static void sigaction_handler(int signum) {
     exit(0);
 }
 
-static void request_tty_update(void) {
-    pthread_mutex_lock(&tty_updater_mutex);
-    tty_update_needed = true;
-    pthread_cond_signal(&tty_cond);
-    pthread_mutex_unlock(&tty_updater_mutex);
-}
-
-static void update_tty_main_thread(void* buffer) {
-    update_tty((char*)buffer, BUFFER_SIZE, true);
-    lv_obj_invalidate(t_box);
-}
-
-static void* tty_update_thread_func(void* arg) {
-    LV_UNUSED(arg);
-
-    while (tty_thread_running) {
-        pthread_mutex_lock(&tty_updater_mutex);
-        while (!tty_update_needed && tty_thread_running) {
-            pthread_cond_wait(&tty_cond, &tty_updater_mutex);
-        }
-
-        if (!tty_thread_running) {
-            pthread_mutex_unlock(&tty_updater_mutex);
-            break;
-        }
-
-        tty_update_needed = false;
-        pthread_mutex_unlock(&tty_updater_mutex);
-
-        char* buffer = ul_terminal_update_interpret_buffer();
-
-        lv_async_call(update_tty_main_thread, buffer);
-    }
-    return NULL;
-}
-
-static void update_tty(char *loc, int length, bool split) {
-    if (!term_needs_update || length <= 0)
+static void update_tty(void) {
+    char buffer[BUFFER_SIZE];
+    size_t length = ul_terminal_read_output(buffer, sizeof(buffer));
+    if (length == 0)
         return;
 
-    if (memcmp(loc, previous_content, length) == 0)
-        return;
-
-    if (strstr(loc, "\033[2J") != NULL) {
-        lv_textarea_set_text(t_box, "");
-    } else {
-        if (split && strlen(lv_textarea_get_text(t_box)) + length >= MAX_TEXTAREA_LENGTH) {
-            split_and_add_tty();
-        } else {
-            size_t current_length = strlen(lv_textarea_get_text(t_box));
-            if (current_length >= MAX_TEXTAREA_LENGTH) {
-                size_t overflow = current_length + length - MAX_TEXTAREA_LENGTH;
-                if (overflow > 0) {
-                    lv_textarea_set_cursor_pos(t_box, 0);
-                    lv_textarea_del_char_forward(t_box);
-                    lv_textarea_set_cursor_pos(t_box, LV_TEXTAREA_CURSOR_LAST);
-                }
-            }
-
-            remove_escape_codes(loc);
-            clean_illegal_chars(loc);
-            lv_textarea_add_text(t_box, loc);
-        }
-    }
-
-    if (split)
-        term_needs_update = false;
-
-    memcpy(previous_content, loc, length);
-    memset(loc, 0, length);
+    ul_termstr_process(&output_parser, buffer, length, tty_output_cb);
+    refresh_tty();
 }
 
-static void split_and_add_tty()
-{
-    char *buffer = ul_terminal_update_interpret_buffer();
-    size_t buffer_len = strlen(buffer);
-    size_t chunk_size = BUFFER_SIZE / 2;
-    size_t chunks = (buffer_len + chunk_size - 1) / chunk_size;
-
-    for (size_t i = 0; i < chunks; i++) {
-        size_t start = i * chunk_size;
-        size_t end = (i + 1) * chunk_size;
-        if (end > buffer_len)
-            end = buffer_len;
-
-        pthread_mutex_lock(&tty_updater_mutex);
-        update_tty(buffer + start, end - start, false);
-        pthread_mutex_unlock(&tty_updater_mutex);
-    }
-
-    term_needs_update = false;
+static void tty_output_cb(ul_termstr_command command, const char *text, unsigned int parameter) {
+    ul_termview_apply(&output_view, command, text, parameter);
 }
 
-static inline void clean_illegal_chars(char *loc)
-{
-    unsigned char *src = (unsigned char *)loc;
-    unsigned char *dst = (unsigned char *)loc;
-
-    while (*src) {
-        if (*src >= 32 && *src <= 126)
-            *dst++ = *src;
-        src++;
-    }
-    *dst = '\0';
+static void refresh_tty(void) {
+    char visible[UL_TERMVIEW_CAPACITY + sizeof(command_buffer)];
+    memcpy(visible, output_view.text, output_view.length);
+    strcpy(visible + output_view.length, command_buffer);
+    uint32_t cut = ul_termview_trim(&output_view, visible);
+    starting_buffer_pos = _lv_txt_get_encoded_length(output_view.text);
+    ending_buffer_pos = starting_buffer_pos + command_buffer_length;
+    lv_textarea_set_text(t_box, visible + cut);
+    uint32_t cursor = command_buffer_length ? (uint32_t)(starting_buffer_pos + command_buffer_pos) :
+                      _lv_txt_encoded_get_char_id(output_view.text, output_view.cursor);
+    lv_textarea_set_cursor_pos(t_box, cursor);
 }
 
 static inline bool is_time_to_update() {
@@ -499,6 +451,13 @@ int main(int argc, char *argv[]) {
     lv_obj_set_size(t_box, hor_res, ver_res-100-keyboard_height);
     lv_event_send(t_box, LV_EVENT_FOCUSED, NULL);
 
+    lv_obj_update_layout(t_box);
+    lv_obj_t *terminal_label = lv_textarea_get_label(t_box);
+    output_view.font = lv_obj_get_style_text_font(terminal_label, LV_PART_MAIN);
+    output_view.letter_space = lv_obj_get_style_text_letter_space(terminal_label, LV_PART_MAIN);
+    output_view.line_space = lv_obj_get_style_text_line_space(terminal_label, LV_PART_MAIN);
+    output_view.width = lv_obj_get_content_width(terminal_label);
+
     /* Keyboard */
     keyboard = lv_keyboard_create(lv_scr_act());
     lv_keyboard_set_mode(keyboard, LV_KEYBOARD_MODE_TEXT_LOWER);
@@ -518,24 +477,13 @@ int main(int argc, char *argv[]) {
 
     clock_gettime(CLOCK_MONOTONIC, &last_update_time);
 
-    if (pthread_create(&tty_update_thread, NULL, tty_update_thread_func, NULL) != 0) {
-        ul_log(UL_LOG_LEVEL_ERROR, "Failed to create TTY update thread");
-        exit(EXIT_FAILURE);
-    }
-
     while(1) {
         lv_task_handler();
         if (is_time_to_update())
-            request_tty_update();
+            update_tty();
 
         usleep(500);
     }
-
-    tty_thread_running = false;
-    pthread_cond_signal(&tty_cond);
-    pthread_join(tty_update_thread, NULL);
-    pthread_mutex_destroy(&tty_updater_mutex);
-    pthread_cond_destroy(&tty_cond);
 
     return 0;
 }
@@ -547,7 +495,7 @@ int main(int argc, char *argv[]) {
 
 /**
  * Generate tick for LVGL.
- * 
+ *
  * @return tick in ms
  */
 uint32_t ul_get_tick(void) {

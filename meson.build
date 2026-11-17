@@ -42,6 +42,7 @@ furios_terminal_sources = [
   'theme.c',
   'themes.c',
   'termstr.c',
+  'termview.c',
 ]
 
 squeek2lvgl_sources = [
@@ -89,3 +90,13 @@ executable(
   dependencies: furios_terminal_dependencies,
   install: true
 )
+
+termstr_test_sources = ['tests/termstr.c', 'termstr.c', 'termview.c', 'font_32.c']
+foreach source : lvgl_sources
+  if source.startswith('lvgl/')
+    termstr_test_sources += source
+  endif
+endforeach
+termstr_test = executable('termstr-test', termstr_test_sources,
+  include_directories: ['lvgl'], build_by_default: false)
+test('termstr', termstr_test)
