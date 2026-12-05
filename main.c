@@ -252,7 +252,7 @@ static void update_tty(char *loc, int length, bool split) {
         lv_textarea_set_text(t_box, "");
     } else {
         if (split && strlen(lv_textarea_get_text(t_box)) + length >= MAX_TEXTAREA_LENGTH) {
-            split_and_add_tty(loc);
+            split_and_add_tty();
         } else {
             size_t current_length = strlen(lv_textarea_get_text(t_box));
             if (current_length >= MAX_TEXTAREA_LENGTH) {
