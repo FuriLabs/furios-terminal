@@ -43,7 +43,7 @@
 static char terminal_buffer[BUFFER_SIZE];
 static size_t terminal_buffer_length = 0;
 
-/* NUL-separated submissions, including their Enter or Tab byte. Keep room
+/* NUL-separated input records, including any Enter or Tab byte. Keep room
  * for another full line while the first write is still in progress. */
 static char pending_input[2 * (BUFFER_SIZE + 1)];
 static size_t pending_length;
@@ -178,8 +178,10 @@ static void* tty_thread(void* arg)
                     terminal_buffer_length = (size_t)length;
             }
             if (!hung_up && (p.revents & POLLOUT) && pending_length > 0) {
+                size_t length = strlen(pending_input);
                 char first_word[5] = {0};
-                sscanf(pending_input, "%4s", first_word);
+                if (pending_input[length - 1] == '\n')
+                    sscanf(pending_input, "%4s", first_word);
                 if (strcmp(first_word, "exit") == 0) {
                     run_kill_child_pids(SIGTERM);
                     kill(pid, SIGTERM);
@@ -188,7 +190,6 @@ static void* tty_thread(void* arg)
                     exit(0);
                 }
 
-                size_t length = strlen(pending_input);
                 ssize_t count = write(tty_fd, pending_input + written, length - written);
                 if (count > 0)
                     written += (size_t)count;
@@ -239,17 +240,21 @@ bool ul_terminal_prepare_current_terminal(int term_width, int term_height) {
 
 bool ul_terminal_submit_input(const char *text, char terminator) {
     size_t length = strlen(text);
-    if (length >= BUFFER_SIZE || (terminator != '\n' && terminator != '\t')) {
+    if (length >= BUFFER_SIZE || (terminator && terminator != '\n' && terminator != '\t')) {
         return false;
     }
+    if (!length && !terminator)
+        return true;
+
     pthread_mutex_lock(&tty_mutex);
-    if (length + 2 > sizeof(pending_input) - pending_length) {
+    if (length + (terminator ? 2 : 1) > sizeof(pending_input) - pending_length) {
         pthread_mutex_unlock(&tty_mutex);
         return false;
     }
     memcpy(pending_input + pending_length, text, length);
     pending_length += length;
-    pending_input[pending_length++] = terminator;
+    if (terminator)
+        pending_input[pending_length++] = terminator;
     pending_input[pending_length++] = '\0';
     pthread_mutex_unlock(&tty_mutex);
     return true;

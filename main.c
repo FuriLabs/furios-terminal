@@ -75,18 +75,17 @@ lv_obj_t* t_box = NULL;
 
 #define UPDATE_INTERVAL 16666 // microseconds (approx. 60 FPS)
 
+static const char ctrl_c_key[] = "Ctrl\n+C";
+static const char ctrl_z_key[] = "Ctrl\n+Z";
+
 static struct timespec last_update_time = {0, 0};
 static ul_termstr_parser output_parser = {0};
 static ul_termview output_view;
+static bool shell_editing;
 
 /**
  * Static prototypes
  */
-
-/**
- * Toggle between showing and hiding the keyboard.
- */
-static void toggle_keyboard_hidden(void);
 
 /**
  * Show / hide the keyboard
@@ -142,21 +141,25 @@ static void theme_button_event_handler(lv_event_t * e);
  * Static functions
  */
 
-static void toggle_keyboard_hidden(void) {
-    is_keyboard_hidden = !is_keyboard_hidden;
-    set_keyboard_hidden(is_keyboard_hidden);
-}
-
 static void set_keyboard_hidden(bool is_hidden) {
+    if (is_keyboard_hidden == is_hidden)
+        return;
+
+    is_keyboard_hidden = is_hidden;
+    lv_coord_t height = lv_obj_get_height(keyboard);
+    lv_coord_t y = is_hidden ? height : 0;
+    lv_obj_set_height(t_box, lv_disp_get_ver_res(lv_obj_get_disp(t_box)) -
+                      lv_obj_get_y(t_box) - (is_hidden ? 0 : height));
+
     if (!conf_opts.general.animations) {
-        lv_obj_set_y(keyboard, is_hidden ? lv_obj_get_height(keyboard) : 0);
+        lv_obj_set_y(keyboard, y);
         return;
     }
 
     lv_anim_t keyboard_anim;
     lv_anim_init(&keyboard_anim);
     lv_anim_set_var(&keyboard_anim, keyboard);
-    lv_anim_set_values(&keyboard_anim, is_hidden ? 0 : lv_obj_get_height(keyboard), is_hidden ? lv_obj_get_y(keyboard) : 0);
+    lv_anim_set_values(&keyboard_anim, lv_obj_get_y_aligned(keyboard), y);
     lv_anim_set_path_cb(&keyboard_anim, lv_anim_path_ease_out);
     lv_anim_set_time(&keyboard_anim, 500);
     lv_anim_set_exec_cb(&keyboard_anim, keyboard_anim_y_cb);
@@ -165,6 +168,42 @@ static void set_keyboard_hidden(bool is_hidden) {
 
 static void keyboard_anim_y_cb(void* obj, int32_t value) {
     lv_obj_set_y(obj, value);
+}
+
+static void keyboard_visibility_cb(lv_event_t *event) {
+    set_keyboard_hidden(lv_event_get_code(event) == LV_EVENT_CANCEL);
+}
+
+static void wrap_control_key_labels(lv_obj_t *kb, lv_keyboard_mode_t mode) {
+    lv_keyboard_set_mode(kb, mode);
+    const lv_btnmatrix_t *matrix = (const lv_btnmatrix_t *)kb;
+    size_t map_size = matrix->btn_cnt + matrix->row_cnt;
+    const char **map = malloc(map_size * sizeof(*map));
+    lv_btnmatrix_ctrl_t *controls = malloc(matrix->btn_cnt * sizeof(*controls));
+    if (map == NULL || controls == NULL) {
+        free(map);
+        free(controls);
+        return;
+    }
+
+    /* LVGL keeps these maps for the lifetime of the keyboard. */
+    memcpy(map, lv_keyboard_get_map_array(kb), map_size * sizeof(*map));
+    memcpy(controls, matrix->ctrl_bits, matrix->btn_cnt * sizeof(*controls));
+    for (size_t i = 0; i + 1 < map_size; i++) {
+        if (strcmp(map[i], "Ctrl+C") == 0)
+            map[i] = ctrl_c_key;
+        else if (strcmp(map[i], "Ctrl+Z") == 0)
+            map[i] = ctrl_z_key;
+    }
+    lv_keyboard_set_map(kb, mode, map, controls);
+}
+
+static bool queue_keyboard_input(const char *text, char terminator) {
+    if (ul_terminal_submit_input(text, terminator))
+        return true;
+
+    ul_log(UL_LOG_LEVEL_WARNING, "PTY input full, keeping current command");
+    return false;
 }
 
 static void keyboard_value_changed_cb(lv_event_t *event) {
@@ -185,16 +224,53 @@ static void keyboard_value_changed_cb(lv_event_t *event) {
         return;
     }
 
+    if (strcmp(key, "abc") == 0 || strcmp(key, "ABC") == 0 || strcmp(key, "123") == 0 ||
+#if LV_USE_ARABIC_PERSIAN_CHARS
+        strcmp(key, "أب") == 0 ||
+#endif
+        strcmp(key, LV_SYMBOL_KEYBOARD) == 0 || strcmp(key, LV_SYMBOL_CLOSE) == 0 ||
+        strcmp(key, LV_SYMBOL_OK) == 0) {
+        int draft_start = starting_buffer_pos;
+        lv_keyboard_def_event_cb(event);
+        starting_buffer_pos = draft_start;
+        return;
+    }
+
+    bool enter = strcmp(key, "Enter") == 0 || strcmp(key, LV_SYMBOL_NEW_LINE) == 0;
+    bool tab = strcmp(key, "Tab") == 0;
+    bool interrupt = key == ctrl_c_key || strcmp(key, "Ctrl+C") == 0;
+    bool suspend = key == ctrl_z_key || strcmp(key, "Ctrl+Z") == 0;
+
+    /* After Tab, the shell owns the line, including any completion. */
+    if (shell_editing) {
+        const char *input = key;
+        if (enter)
+            input = "\n";
+        else if (tab)
+            input = "\t";
+        else if (interrupt)
+            input = "\003";
+        else if (suspend)
+            input = "\032";
+        else if (strcmp(key, LV_SYMBOL_BACKSPACE) == 0)
+            input = "\177";
+        else if (strcmp(key, LV_SYMBOL_LEFT) == 0)
+            input = "\033[D";
+        else if (strcmp(key, LV_SYMBOL_RIGHT) == 0)
+            input = "\033[C";
+
+        if (queue_keyboard_input(input, '\0') && (enter || interrupt))
+            shell_editing = false;
+        return;
+    }
+
     /* The fork's default submit handler overwrites the character at the
      * cursor. Submit the full draft without editing it, even mid-line. */
-    bool tab = strcmp(key, "Tab") == 0;
-    bool interrupt = strcmp(key, "Ctrl+C") == 0;
-    if (tab || strcmp(key, "Enter") == 0 || strcmp(key, LV_SYMBOL_NEW_LINE) == 0) {
-        if (!ul_terminal_submit_input(command_buffer, tab ? '\t' : '\n')) {
-            ul_log(UL_LOG_LEVEL_WARNING, "PTY input full, keeping current command");
+    if (enter || tab) {
+        if (!queue_keyboard_input(command_buffer, tab ? '\t' : '\n'))
             return;
-        }
-    } else if (interrupt || strcmp(key, "Ctrl+Z") == 0) {
+        shell_editing = tab;
+    } else if (interrupt || suspend) {
         ul_terminal_interrupt(interrupt ? SIGINT : SIGTSTP);
     } else {
         if (strlen(command_buffer) + strlen(key) >= sizeof(command_buffer) &&
@@ -460,16 +536,20 @@ int main(int argc, char *argv[]) {
 
     /* Keyboard */
     keyboard = lv_keyboard_create(lv_scr_act());
-    lv_keyboard_set_mode(keyboard, LV_KEYBOARD_MODE_TEXT_LOWER);
+    wrap_control_key_labels(keyboard, LV_KEYBOARD_MODE_TEXT_UPPER);
+    wrap_control_key_labels(keyboard, LV_KEYBOARD_MODE_TEXT_LOWER);
     lv_keyboard_set_textarea(keyboard, t_box);
     lv_obj_remove_event_cb(keyboard, lv_keyboard_def_event_cb);
     lv_obj_add_event_cb(keyboard, keyboard_value_changed_cb, LV_EVENT_VALUE_CHANGED, NULL);
     lv_obj_add_event_cb(keyboard, keyboard_ready_cb, LV_EVENT_READY, NULL);
-    lv_obj_set_pos(keyboard, 0, is_keyboard_hidden ? keyboard_height : 0);
+    lv_obj_add_event_cb(keyboard, keyboard_visibility_cb, LV_EVENT_CANCEL, NULL);
+    lv_obj_add_event_cb(t_box, keyboard_visibility_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_set_pos(keyboard, 0, keyboard_height);
     lv_obj_set_size(keyboard, hor_res, keyboard_height);
     ul_theme_prepare_keyboard(keyboard);
 
-    toggle_keyboard_hidden();
+    lv_obj_update_layout(keyboard);
+    set_keyboard_hidden(false);
 
 
     if (!ul_terminal_prepare_current_terminal((int)lv_obj_get_width(t_box),(int)lv_obj_get_height(t_box)))

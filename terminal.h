@@ -38,7 +38,8 @@
 bool ul_terminal_prepare_current_terminal(int term_width, int term_height);
 
 /**
- * Queue a copy of the input followed by a newline or tab.
+ * Queue a copy of the input, optionally followed by a newline or tab.
+ * Pass '\0' as the terminator to forward keys directly to the PTY.
  * Return false if the caller should keep the draft and retry later.
  */
 bool ul_terminal_submit_input(const char *text, char terminator);
