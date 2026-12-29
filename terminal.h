@@ -23,8 +23,8 @@
 #define UL_TERMINAL_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
-#include <pthread.h>
 
 #include "lvgl/lvgl.h"
 #include "lv_drv_conf.h"
@@ -38,17 +38,21 @@
 bool ul_terminal_prepare_current_terminal(int term_width, int term_height);
 
 /**
- * Reset the current TTY to text output.
+ * Queue a copy of the input, optionally followed by a newline or tab.
+ * Pass '\0' as the terminator to forward keys directly to the PTY.
+ * Return false if the caller should keep the draft and retry later.
  */
-void ul_terminal_reset_current_terminal(void);
+bool ul_terminal_submit_input(const char *text, char terminator);
 
 /**
-* Intepret keyboard input and add it to command buffer
-*/
-char* ul_terminal_update_interpret_buffer();
+ * Cancel pending input and request SIGINT or SIGTSTP for the shell.
+ */
+void ul_terminal_interrupt(int signo);
 
-extern bool term_needs_update;
-
-extern pthread_mutex_t tty_mutex;
+/**
+ * Copy and consume pending PTY output. The result is a byte count, not a
+ * NUL-terminated string. Parsing and widget updates belong to the UI thread.
+ */
+size_t ul_terminal_read_output(char *buffer, size_t capacity);
 
 #endif /* UL_TERMINAL_H */

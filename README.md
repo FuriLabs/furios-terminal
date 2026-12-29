@@ -64,6 +64,8 @@ $ sudo ./_build/furios-terminal
 
 With meson <0\.55 use `ninja` instead of `meson compile`\.
 
+Run the terminal output tests with `meson test -C _build termstr`.
+
 ### Optional features
 
 If [libdrm] is installed, the DRM backend will be compiled automatically. It's possible to

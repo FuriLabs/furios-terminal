@@ -17,4 +17,45 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-void remove_escape_codes(char *buffer);
+#ifndef UL_TERMSTR_H
+#define UL_TERMSTR_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef enum {
+	UL_TERMSTR_TEXT,
+	UL_TERMSTR_NEWLINE,
+	UL_TERMSTR_CARRIAGE_RETURN,
+	UL_TERMSTR_TAB,
+	UL_TERMSTR_BACKSPACE,
+	UL_TERMSTR_CLEAR,
+	UL_TERMSTR_ERASE_LINE
+} ul_termstr_command;
+
+typedef void (*ul_termstr_output_cb)(ul_termstr_command command, const char *text, unsigned int parameter);
+
+typedef struct {
+	unsigned int state;
+	unsigned int parameter;
+	bool ignore_csi;
+	bool osc;
+	char text[129];
+	size_t text_length;
+	char utf8[5];
+	unsigned int utf8_length;
+	unsigned int utf8_remaining;
+	uint32_t codepoint;
+	uint32_t minimum_codepoint;
+} ul_termstr_parser;
+
+/**
+ * Process one output chunk. Zero-initialise the parser once per PTY stream.
+ * Formatting and unsupported screen operations are discarded. Supported text
+ * controls are emitted separately. ESC c and CSI 2 J reset the transcript.
+ * Incomplete escape sequences and UTF-8 characters survive reads.
+ */
+void ul_termstr_process(ul_termstr_parser *parser, const char *buffer, size_t length, ul_termstr_output_cb output);
+
+#endif /* UL_TERMSTR_H */
