@@ -28,6 +28,7 @@
 #include "termstr.h"
 
 #include <fcntl.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <unistd.h>
 
@@ -66,12 +67,6 @@ static void run_kill_child_pids(int signal);
 
 static void clean_command_buffer();
 
-typedef struct term_dimen
-{
-    int width;
-    int height;
-} term_dimen;
-
 /**
  * Static functions
  */
@@ -107,12 +102,13 @@ void disable_echo(int fd) {
 
 static void* tty_thread(void* arg)
 {
-    struct winsize ws = {0};
-    struct term_dimen *tty_dimen = (struct term_dimen*)arg;
-
-    ws.ws_col = tty_dimen->width / 8; //max width of font_32
-    ws.ws_row = tty_dimen->height / 16; //max height of font_32
+    struct winsize ws = *(struct winsize *)arg;
+    free(arg);
     pid = forkpty(&tty_fd, NULL, NULL, &ws);
+    if (pid < 0) {
+        ul_log(UL_LOG_LEVEL_ERROR, "Could not create PTY");
+        return NULL;
+    }
     if (sig_int_pid < 0)
         sig_int_pid = pid;
 
@@ -221,20 +217,23 @@ static void* tty_thread(void* arg)
  * Public functions
  */
 
-bool ul_terminal_prepare_current_terminal(int term_width, int term_height) {
+bool ul_terminal_prepare_current_terminal(int columns, int rows) {
 
     pthread_t tty_id;
+    struct winsize *ws = calloc(1, sizeof(*ws));
+    if (ws == NULL) {
+        ul_log(UL_LOG_LEVEL_WARNING, "Could not allocate PTY dimensions");
+        return false;
+    }
+    ws->ws_col = columns < 1 ? 1 : columns > USHRT_MAX ? USHRT_MAX : columns;
+    ws->ws_row = rows < 1 ? 1 : rows > USHRT_MAX ? USHRT_MAX : rows;
 
-    struct term_dimen dimen;
-
-    dimen.width = term_width;
-    dimen.height = term_height;
-
-    if (pthread_create(&tty_id, NULL, tty_thread, (void*)&dimen) != 0) {
+    if (pthread_create(&tty_id, NULL, tty_thread, ws) != 0) {
+        free(ws);
         ul_log(UL_LOG_LEVEL_WARNING, "Could not start TTY thread");
         return false;
     }
-
+    pthread_detach(tty_id);
     return true;
 }
 

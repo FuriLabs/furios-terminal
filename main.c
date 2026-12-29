@@ -146,6 +146,8 @@ static void back_button_event_handler(lv_event_t * e);
 
 static void theme_button_event_handler(lv_event_t * e);
 
+static bool prepare_terminal(void);
+
 /**
  * Static functions
  */
@@ -343,6 +345,22 @@ static void theme_button_event_handler(lv_event_t * e) {
     is_alternate_theme = !is_alternate_theme;
 }
 
+static bool prepare_terminal(void) {
+    lv_obj_update_layout(t_box);
+    lv_obj_t *terminal_label = lv_textarea_get_label(t_box);
+    const lv_font_t *terminal_font = lv_obj_get_style_text_font(terminal_label, LV_PART_MAIN);
+    const int letter_space = lv_obj_get_style_text_letter_space(terminal_label, LV_PART_MAIN);
+    const int line_space = lv_obj_get_style_text_line_space(terminal_label, LV_PART_MAIN);
+    const int cell_width = lv_font_get_glyph_width(terminal_font, 'M', '\0') + letter_space;
+    const int cell_height = lv_font_get_line_height(terminal_font) + line_space;
+    const int content_width = lv_obj_get_content_width(terminal_label);
+    const int content_height = lv_obj_get_content_height(t_box);
+
+    return cell_width > 0 && cell_height > 0 &&
+           ul_terminal_prepare_current_terminal((content_width + letter_space) / cell_width,
+                                                (content_height + line_space) / cell_height);
+}
+
 /**
  * Main
  */
@@ -513,7 +531,7 @@ int main(int argc, char *argv[]) {
     toggle_keyboard_hidden();
 
 
-    if (!ul_terminal_prepare_current_terminal((int)lv_obj_get_width(t_box),(int)lv_obj_get_height(t_box)))
+    if (!prepare_terminal())
         lv_textarea_add_text(t_box, "Could not prepare the terminal!");
 
     clock_gettime(CLOCK_MONOTONIC, &last_update_time);

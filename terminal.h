@@ -33,9 +33,9 @@
 #define BUFFER_SIZE 4096
 
 /**
- * Prepare the current TTY for graphics output.
+ * Start the PTY with character columns and visible rows, clamped to winsize.
  */
-bool ul_terminal_prepare_current_terminal(int term_width, int term_height);
+bool ul_terminal_prepare_current_terminal(int columns, int rows);
 
 /**
  * Reset the current TTY to text output.
