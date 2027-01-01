@@ -34,6 +34,8 @@ furios_terminal_sources = [
   'config.c',
   'cursor.c',
   'font_32.c',
+  'images/furilabs_black.c',
+  'images/furilabs_white.c',
   'indev.c',
   'log.c',
   'main.c',

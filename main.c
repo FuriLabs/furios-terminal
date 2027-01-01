@@ -69,6 +69,12 @@ bool is_keyboard_hidden = true;
 
 lv_obj_t *keyboard = NULL;
 lv_obj_t* t_box = NULL;
+static lv_obj_t *top_bar = NULL;
+static lv_obj_t *logo = NULL;
+static lv_coord_t top_bar_height = 0;
+
+LV_IMG_DECLARE(furilabs_white)
+LV_IMG_DECLARE(furilabs_black)
 
 #define MAX_TEXTAREA_LENGTH 9314
 #define UPDATE_INTERVAL 16666 // microseconds (approx. 60 FPS)
@@ -330,10 +336,32 @@ static void back_button_event_handler(lv_event_t * e) {
     exit(0);
 }
 
+static void apply_theme(const ul_theme *theme) {
+    ul_theme_apply(theme);
+
+    if (top_bar == NULL || logo == NULL) {
+        return;
+    }
+
+    /* The logo carries no transparency: the black one is drawn on white and
+     * the white one on black. Which suits a theme is read from the brightness
+     * of its window colour, and the bar takes that same background. */
+    const uint32_t bg = theme->window.bg_color;
+    const uint32_t luma = (((bg >> 16) & 0xff) * 299 + ((bg >> 8) & 0xff) * 587
+        + (bg & 0xff) * 114) / 1000;
+    const bool light = luma > 127;
+
+    lv_img_set_src(logo, light ? (const void *) &furilabs_black
+        : (const void *) &furilabs_white);
+    lv_obj_set_style_bg_color(top_bar,
+        light ? lv_color_white() : lv_color_black(), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(top_bar, LV_OPA_COVER, LV_PART_MAIN);
+}
+
 static void theme_button_event_handler(lv_event_t * e) {
     LV_UNUSED(e);
 
-    ul_theme_apply(&(ul_themes_themes[is_alternate_theme
+    apply_theme(&(ul_themes_themes[is_alternate_theme
         ? conf_opts.theme.alternate_id : conf_opts.theme.default_id]));
 
     // Toggle the theme flag for the next event
@@ -409,10 +437,19 @@ int main(int argc, char *argv[]) {
         dpi = cli_opts.dpi;
     }
 
-    /* Prepare display buffer */
-    const size_t buf_size = hor_res * ver_res / 10; /* At least 1/10 of the display size is recommended */
+    /* One buffer the size of the screen. The display driver turns every flush
+     * into a blit and a flip of its own, so a buffer of a tenth made a change
+     * that touches the whole screen arrive in ten visible steps. A change that
+     * touches one line of text still redraws that line alone. */
+    size_t buf_size = (size_t) hor_res * (size_t) ver_res;
     lv_disp_draw_buf_t disp_buf;
-    lv_color_t *buf = (lv_color_t *)malloc(buf_size * sizeof(lv_color_t));
+    lv_color_t *buf = (lv_color_t *) malloc(buf_size * sizeof(lv_color_t));
+
+    if (buf == NULL) {
+        buf_size = (size_t) hor_res * (size_t) ver_res / 10;
+        buf = (lv_color_t *) malloc(buf_size * sizeof(lv_color_t));
+    }
+
     lv_disp_draw_buf_init(&disp_buf, buf, NULL, buf_size);
 
     /* Register display driver */
@@ -436,14 +473,34 @@ int main(int argc, char *argv[]) {
     const int padding = keyboard_height / 8;
     const int label_width = hor_res - 2 * padding;
 
-    ul_theme_apply(&(ul_themes_themes[conf_opts.theme.default_id]));
+    /* The strip the camera sits in, the same bar and height the recovery menu
+     * draws. gmobile gives the FLX1 a circle ending at row 111 of 2412, and
+     * the FLX1s and the FLX1X a rectangle 102 deep on a panel of 1600, where a
+     * sixteenth of the screen is 100 and falls short. */
+    top_bar_height = LV_MAX(120, (int) ver_res / 16);
+
+    top_bar = lv_obj_create(lv_scr_act());
+    lv_obj_add_flag(top_bar, UL_WIDGET_HEADER);
+    lv_obj_clear_flag(top_bar, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(top_bar, LV_PCT(100), top_bar_height);
+    lv_obj_set_pos(top_bar, 0, 0);
+    lv_obj_set_style_radius(top_bar, 0, LV_PART_MAIN);
+
+    logo = lv_img_create(top_bar);
+    lv_img_set_zoom(logo, (lv_coord_t) ((top_bar_height
+        - 2 * LV_MIN(10, top_bar_height / 8)) * 256
+        / LV_MAX(1, (lv_coord_t) furilabs_white.header.h)));
+    lv_obj_center(logo);
+
+    apply_theme(&(ul_themes_themes[conf_opts.theme.default_id]));
 
     /* Main flexbox */
     lv_obj_t *container = lv_obj_create(lv_scr_act());
     lv_obj_set_flex_flow(container, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(container, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_size(container, LV_PCT(100), ver_res - keyboard_height);
-    lv_obj_set_pos(container, 0, 0);
+    lv_obj_set_size(container, LV_PCT(100),
+        ver_res - keyboard_height - top_bar_height);
+    lv_obj_set_pos(container, 0, top_bar_height);
     lv_obj_set_style_pad_row(container, padding, LV_PART_MAIN);
     lv_obj_set_style_pad_bottom(container, padding, LV_PART_MAIN);
 
@@ -457,6 +514,7 @@ int main(int argc, char *argv[]) {
     lv_obj_set_width(top_label_container, LV_PCT(100));
     lv_obj_set_height(top_label_container, LV_SIZE_CONTENT);
     lv_obj_set_align(top_label_container, LV_ALIGN_TOP_MID);
+    lv_obj_set_y(top_label_container, top_bar_height);
 
     /* Back button */
     lv_obj_t *back_btn = lv_btn_create(top_label_container);
@@ -492,8 +550,14 @@ int main(int argc, char *argv[]) {
     lv_style_set_border_color(&t_box_style, lv_color_black());
     lv_obj_add_style(t_box, &t_box_style, LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_refresh_style(t_box, LV_PART_MAIN,LV_STYLE_PROP_ANY);
-    lv_obj_align(t_box, LV_ALIGN_TOP_MID, 0, 100);
-    lv_obj_set_size(t_box, hor_res, ver_res-100-keyboard_height);
+    /* The row of buttons is measured rather than assumed, so the text starts
+     * right below it whatever the theme's padding is. */
+    lv_obj_update_layout(top_label_container);
+    const lv_coord_t text_top = top_bar_height
+        + lv_obj_get_height(top_label_container);
+
+    lv_obj_align(t_box, LV_ALIGN_TOP_MID, 0, text_top);
+    lv_obj_set_size(t_box, hor_res, ver_res - text_top - keyboard_height);
     lv_event_send(t_box, LV_EVENT_FOCUSED, NULL);
 
     /* Keyboard */
