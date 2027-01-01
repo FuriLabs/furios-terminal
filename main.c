@@ -502,6 +502,13 @@ int main(int argc, char *argv[]) {
     /* Keyboard */
     keyboard = lv_keyboard_create(lv_scr_act());
     lv_keyboard_set_mode(keyboard, LV_KEYBOARD_MODE_TEXT_LOWER);
+
+    /* The layout read from the configuration was never put on the keyboard, so
+     * every language fell back to the stock map built into lvgl: the keys sat
+     * in the wrong places and the layer switchers this program already handles
+     * were never drawn. */
+    sq2lv_switch_layout(keyboard, conf_opts.keyboard.layout_id > SQ2LV_LAYOUT_NONE
+        ? conf_opts.keyboard.layout_id : SQ2LV_LAYOUT_US);
     lv_keyboard_set_textarea(keyboard, t_box);
     lv_obj_remove_event_cb(keyboard, lv_keyboard_def_event_cb);
     lv_obj_add_event_cb(keyboard, keyboard_value_changed_cb, LV_EVENT_VALUE_CHANGED, NULL);
