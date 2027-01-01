@@ -333,11 +333,8 @@ static void back_button_event_handler(lv_event_t * e) {
 static void theme_button_event_handler(lv_event_t * e) {
     LV_UNUSED(e);
 
-    if (is_alternate_theme) {
-        ul_theme_apply(&(ul_themes_themes[1]));
-    } else {
-        ul_theme_apply(&(ul_themes_themes[0]));
-    }
+    ul_theme_apply(&(ul_themes_themes[is_alternate_theme
+        ? conf_opts.theme.alternate_id : conf_opts.theme.default_id]));
 
     // Toggle the theme flag for the next event
     is_alternate_theme = !is_alternate_theme;
@@ -439,7 +436,7 @@ int main(int argc, char *argv[]) {
     const int padding = keyboard_height / 8;
     const int label_width = hor_res - 2 * padding;
 
-    ul_theme_apply(&(ul_themes_themes[0]));
+    ul_theme_apply(&(ul_themes_themes[conf_opts.theme.default_id]));
 
     /* Main flexbox */
     lv_obj_t *container = lv_obj_create(lv_scr_act());
