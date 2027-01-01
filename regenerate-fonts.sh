@@ -8,6 +8,9 @@ npx lv_font_conv --bpp 4 --size 32 --no-compress -o font_32.c --format lvgl \
       --range '0x00A0-0x00FF' \
       --range '0x0100-0x017F' \
       --range '0x0370-0x03FF' \
+      --range '0x0400-0x045F' \
+      --range '0x0490-0x0491' \
+      --range '0x0218-0x021B' \
       --range '0x2000-0x206F' \
       --range '0x20A0-0x20CF' \
       --range '0x2200-0x22FF' \
